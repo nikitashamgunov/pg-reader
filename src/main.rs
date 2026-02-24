@@ -5,6 +5,8 @@ mod varlena;
 mod relmapper;
 mod relation;
 mod datum;
+mod pglz;
+mod toast;
 mod types;
 mod catalog;
 
@@ -18,7 +20,7 @@ use datum::{deform_tuple, Datum};
 use page::{read_line_pointers, get_tuple_bytes, RawPage};
 use relation::RelationReader;
 use tuple::TupleHeader;
-use types::format_datum;
+use types::{format_datum, ToastFetcher};
 
 #[derive(Parser)]
 #[command(
@@ -72,7 +74,7 @@ fn main() -> Result<()> {
         None // will accept any schema
     };
 
-    let (table_oid, filenode, _relnatts, relnamespace, relisshared) = catalog
+    let (table_oid, filenode, _relnatts, relnamespace, relisshared, _reltoastrelid) = catalog
         .find_table(db_oid, &cli.table, schema_oid)
         .with_context(|| format!("Looking up table '{}' in pg_class", cli.table))?;
 
@@ -102,6 +104,8 @@ fn main() -> Result<()> {
         _ => print_table_header(&col_names),
     }
 
+    let toast_fetcher = ToastFetcher { data_dir: &cli.data_dir, db_oid };
+
     let mut row_count = 0u64;
     let mut reader = if relisshared {
         RelationReader::new_with_path(cli.data_dir.join("global"), filenode)
@@ -130,7 +134,7 @@ fn main() -> Result<()> {
                         .enumerate()
                         .map(|(i, col)| {
                             let d = datums.get(i).unwrap_or(&Datum::Null);
-                            format_datum(d, col.atttypid, col.atttypmod)
+                            format_datum(d, col.atttypid, col.atttypmod, Some(&toast_fetcher))
                         })
                         .collect();
 

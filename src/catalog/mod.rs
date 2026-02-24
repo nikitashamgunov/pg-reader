@@ -124,13 +124,13 @@ impl CatalogReader {
     }
 
     /// Find table info from pg_class.
-    /// Returns (table_oid, relfilenode, relnatts, relnamespace, relisshared).
+    /// Returns (table_oid, relfilenode, relnatts, relnamespace, relisshared, reltoastrelid).
     pub fn find_table(
         &self,
         db_oid: u32,
         table_name: &str,
         schema_oid: Option<u32>,
-    ) -> Result<(u32, u32, i16, u32, bool), PgError> {
+    ) -> Result<(u32, u32, i16, u32, bool, u32), PgError> {
         let local_map_path = self.data_dir
             .join("base")
             .join(db_oid.to_string())
@@ -142,19 +142,20 @@ impl CatalogReader {
         let global_relmap = RelMap::read(&global_map_path)?;
 
         let cols = pg_class_cols();
-        let mut result: Option<(u32, u32, i16, u32, bool)> = None;
+        let mut result: Option<(u32, u32, i16, u32, bool, u32)> = None;
 
         self.scan_relation(db_oid, filenode, |tuple_bytes, hdr| {
             let datums = deform_tuple(tuple_bytes, hdr, &cols);
             // col 0=oid, 1=relname, 2=relnamespace, 7=relfilenode,
-            // col 15=relisshared, 17=relkind, 18=relnatts
-            let oid = datum_as_u32(datums.get(0).unwrap_or(&Datum::Null));
-            let relname = datum_as_name(datums.get(1).unwrap_or(&Datum::Null));
-            let relnamespace = datum_as_u32(datums.get(2).unwrap_or(&Datum::Null));
-            let relfilenode = datum_as_u32(datums.get(7).unwrap_or(&Datum::Null));
-            let relisshared = datum_as_bool(datums.get(15).unwrap_or(&Datum::Null)).unwrap_or(false);
-            let relkind = datum_as_u8(datums.get(17).unwrap_or(&Datum::Null));
-            let relnatts = datum_as_i16(datums.get(18).unwrap_or(&Datum::Null));
+            // col 13=reltoastrelid, 15=relisshared, 17=relkind, 18=relnatts
+            let oid           = datum_as_u32(datums.get(0).unwrap_or(&Datum::Null));
+            let relname       = datum_as_name(datums.get(1).unwrap_or(&Datum::Null));
+            let relnamespace  = datum_as_u32(datums.get(2).unwrap_or(&Datum::Null));
+            let relfilenode   = datum_as_u32(datums.get(7).unwrap_or(&Datum::Null));
+            let reltoastrelid = datum_as_u32(datums.get(13).unwrap_or(&Datum::Null)).unwrap_or(0);
+            let relisshared   = datum_as_bool(datums.get(15).unwrap_or(&Datum::Null)).unwrap_or(false);
+            let relkind       = datum_as_u8(datums.get(17).unwrap_or(&Datum::Null));
+            let relnatts      = datum_as_i16(datums.get(18).unwrap_or(&Datum::Null));
 
             if let (Some(oid), Some(name), Some(relnamespace), Some(relfilenode), Some(relkind), Some(relnatts)) =
                 (oid, relname, relnamespace, relfilenode, relkind, relnatts)
@@ -175,7 +176,7 @@ impl CatalogReader {
                     } else {
                         relfilenode
                     };
-                    result = Some((oid, actual_filenode, relnatts, relnamespace, relisshared));
+                    result = Some((oid, actual_filenode, relnatts, relnamespace, relisshared, reltoastrelid));
                     return true; // stop scanning
                 }
             }
@@ -183,6 +184,49 @@ impl CatalogReader {
         })?;
 
         result.ok_or_else(|| PgError::TableNotFound(table_name.to_owned()))
+    }
+
+    /// Find the filenode for any relation given its OID.
+    /// Returns (filenode, relisshared).
+    pub fn find_relation_filenode(&self, db_oid: u32, rel_oid: u32) -> Result<(u32, bool), PgError> {
+        let local_map_path = self.data_dir
+            .join("base")
+            .join(db_oid.to_string())
+            .join("pg_filenode.map");
+        let local_relmap = RelMap::read(&local_map_path)?;
+        let pg_class_filenode = local_relmap.lookup_required(RELATION_RELATION_ID)?;
+
+        let global_map_path = self.data_dir.join("global").join("pg_filenode.map");
+        let global_relmap = RelMap::read(&global_map_path)?;
+
+        let cols = pg_class_cols();
+        let mut result: Option<(u32, bool)> = None;
+
+        self.scan_relation(db_oid, pg_class_filenode, |tuple_bytes, hdr| {
+            let datums = deform_tuple(tuple_bytes, hdr, &cols);
+            let oid         = datum_as_u32(datums.get(0).unwrap_or(&Datum::Null));
+            let relfilenode = datum_as_u32(datums.get(7).unwrap_or(&Datum::Null));
+            let relisshared = datum_as_bool(datums.get(15).unwrap_or(&Datum::Null)).unwrap_or(false);
+
+            if let (Some(oid), Some(relfilenode)) = (oid, relfilenode) {
+                if oid == rel_oid {
+                    let actual_filenode = if relfilenode == 0 {
+                        if relisshared {
+                            global_relmap.lookup(oid).unwrap_or(oid)
+                        } else {
+                            local_relmap.lookup(oid).unwrap_or(oid)
+                        }
+                    } else {
+                        relfilenode
+                    };
+                    result = Some((actual_filenode, relisshared));
+                    return true;
+                }
+            }
+            false
+        })?;
+
+        result.ok_or_else(|| PgError::TableNotFound(format!("OID {}", rel_oid)))
     }
 
     /// Load column descriptors for a table from pg_attribute.

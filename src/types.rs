@@ -1,14 +1,46 @@
+use std::path::Path;
 use crate::catalog::defs::type_oid;
 use crate::datum::Datum;
+use crate::pglz;
+use crate::toast;
+
+/// Context needed to resolve out-of-line and compressed TOAST values.
+pub struct ToastFetcher<'a> {
+    pub data_dir: &'a Path,
+    pub db_oid: u32,
+}
 
 /// Format a datum as a human-readable string for display.
-pub fn format_datum(d: &Datum, type_oid_val: u32, atttypmod: i32) -> String {
+pub fn format_datum(d: &Datum, type_oid_val: u32, atttypmod: i32, ctx: Option<&ToastFetcher>) -> String {
     match d {
         Datum::Null => "NULL".to_owned(),
-        Datum::Toast { value_id, toast_rel } => {
-            format!("<TOAST:val={},rel={}>", value_id, toast_rel)
+
+        Datum::Compressed { rawsize, method, bytes } => {
+            match method {
+                0 => match pglz::decompress(bytes, *rawsize as usize) {
+                    Some(decompressed) => format_bytes(&decompressed, type_oid_val, atttypmod),
+                    None => "<pglz decompression failed>".to_owned(),
+                },
+                1 => "<lz4 compressed (unsupported)>".to_owned(),
+                _ => "<compressed>".to_owned(),
+            }
         }
-        Datum::Compressed(_) => "<compressed>".to_owned(),
+
+        Datum::Toast { value_id, toast_rel, rawsize, extinfo } => {
+            match ctx {
+                Some(fetcher) => {
+                    match toast::fetch_toast(
+                        fetcher.data_dir, fetcher.db_oid,
+                        *toast_rel, *value_id, *rawsize, *extinfo,
+                    ) {
+                        Some(bytes) => format_bytes(&bytes, type_oid_val, atttypmod),
+                        None => format!("<TOAST fetch failed: val={}, rel={}>", value_id, toast_rel),
+                    }
+                }
+                None => format!("<TOAST:val={},rel={}>", value_id, toast_rel),
+            }
+        }
+
         Datum::Bytes(b) => format_bytes(b, type_oid_val, atttypmod),
     }
 }

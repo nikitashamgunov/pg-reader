@@ -9,9 +9,11 @@ use crate::varlena::{decode_varlena, VarlenaDecoded};
 #[derive(Debug)]
 pub enum Datum<'a> {
     Null,
-    Bytes(&'a [u8]),         // fixed-length or inline varlena data
-    Compressed(&'a [u8]),    // compressed varlena (raw compressed bytes)
-    Toast { value_id: u32, toast_rel: u32 }, // external TOAST reference
+    Bytes(&'a [u8]),
+    /// Inline compressed varlena. `rawsize` = uncompressed size, `method` = 0 (pglz) or 1 (lz4).
+    Compressed { rawsize: u32, method: u32, bytes: &'a [u8] },
+    /// External TOAST pointer. `rawsize` = uncompressed size, `extinfo` = va_extinfo word.
+    Toast { value_id: u32, toast_rel: u32, rawsize: i32, extinfo: u32 },
 }
 
 /// Align `pos` up to `align` bytes (must be power of two).
@@ -77,12 +79,17 @@ pub fn deform_tuple<'a>(raw: &'a [u8], hdr: &TupleHeader, cols: &[ColDef]) -> Ve
                     result.push(Datum::Bytes(bytes));
                     pos += consumed;
                 }
-                Some((VarlenaDecoded::Compressed(bytes), consumed)) => {
-                    result.push(Datum::Compressed(bytes));
+                Some((VarlenaDecoded::Compressed { rawsize, method, bytes }, consumed)) => {
+                    result.push(Datum::Compressed { rawsize, method, bytes });
                     pos += consumed;
                 }
                 Some((VarlenaDecoded::Toast(tp), consumed)) => {
-                    result.push(Datum::Toast { value_id: tp.va_valueid, toast_rel: tp.va_toastrelid });
+                    result.push(Datum::Toast {
+                        value_id: tp.va_valueid,
+                        toast_rel: tp.va_toastrelid,
+                        rawsize: tp.va_rawsize,
+                        extinfo: tp.va_extinfo,
+                    });
                     pos += consumed;
                 }
                 None => {

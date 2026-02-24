@@ -17,11 +17,12 @@ pub const TOAST_POINTER_SIZE: usize = 18;
 
 /// varatt_external layout (16 bytes, no padding):
 ///   0: va_rawsize    i32
-///   4: va_extinfo    u32
+///   4: va_extinfo    u32  (bits 0-1 = compression method, bits 2-31 = compressed size)
 ///   8: va_valueid    u32 (OID)
 ///  12: va_toastrelid u32 (OID)
 pub struct ToastPointer {
     pub va_rawsize: i32,
+    pub va_extinfo: u32,
     pub va_valueid: u32,
     pub va_toastrelid: u32,
 }
@@ -30,8 +31,11 @@ pub struct ToastPointer {
 pub enum VarlenaDecoded<'a> {
     /// Inline data (uncompressed). Slice contains just the data bytes (no header).
     Inline(&'a [u8]),
-    /// Compressed inline data. We return the raw compressed bytes for now.
-    Compressed(&'a [u8]),
+    /// Compressed inline data.
+    /// `rawsize` = uncompressed size (from va_tcinfo bits 2-31).
+    /// `method`  = compression method (0=pglz, 1=lz4).
+    /// `bytes`   = raw compressed payload (no headers).
+    Compressed { rawsize: u32, method: u32, bytes: &'a [u8] },
     /// External TOAST pointer.
     Toast(ToastPointer),
 }
@@ -54,8 +58,9 @@ pub fn decode_varlena<'a>(data: &'a [u8], pos: usize) -> Option<(VarlenaDecoded<
             // varatt_external starts at pos+2
             let d = &data[pos + 2..];
             let tp = ToastPointer {
-                va_rawsize: i32::from_le_bytes([d[0], d[1], d[2], d[3]]),
-                va_valueid: u32::from_le_bytes([d[8], d[9], d[10], d[11]]),
+                va_rawsize:    i32::from_le_bytes([d[0],  d[1],  d[2],  d[3]]),
+                va_extinfo:    u32::from_le_bytes([d[4],  d[5],  d[6],  d[7]]),
+                va_valueid:    u32::from_le_bytes([d[8],  d[9],  d[10], d[11]]),
                 va_toastrelid: u32::from_le_bytes([d[12], d[13], d[14], d[15]]),
             };
             return Some((VarlenaDecoded::Toast(tp), TOAST_POINTER_SIZE));
@@ -82,13 +87,19 @@ pub fn decode_varlena<'a>(data: &'a [u8], pos: usize) -> Option<(VarlenaDecoded<
     let header = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
 
     if header & 0x03 == 0x02 {
-        // Compressed: total_len includes header (4 bytes) + compression info (4 bytes) + data
+        // Compressed: total_len includes header (4 bytes) + va_tcinfo (4 bytes) + data.
         let total_len = (header >> 2) as usize;
         if total_len < 8 || pos + total_len > data.len() {
             return None;
         }
+        // va_tcinfo layout (VARLENA_EXTSIZE_BITS = 30):
+        //   bits  0-29: rawsize (original uncompressed data size, excl. header)
+        //   bits 30-31: compression method (0=pglz, 1=lz4, 3=invalid/none)
+        let tcinfo  = u32::from_le_bytes([data[pos+4], data[pos+5], data[pos+6], data[pos+7]]);
+        let rawsize = tcinfo & 0x3FFF_FFFF;
+        let method  = tcinfo >> 30;
         let payload = &data[pos + 8..pos + total_len];
-        return Some((VarlenaDecoded::Compressed(payload), total_len));
+        return Some((VarlenaDecoded::Compressed { rawsize, method, bytes: payload }, total_len));
     }
 
     // Uncompressed 4-byte header
