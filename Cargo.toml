@@ -1,0 +1,14 @@
+[package]
+name = "pg-reader"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "pg-reader"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+crc32c = "0.6"
+thiserror = "1"
+anyhow = "1"
